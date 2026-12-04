@@ -1,89 +1,75 @@
-# 🪙 SplitMon — Onchain Bill Splitter on Monad
+# SplitMon — Onchain Bill Splitter
 
-**Split expenses with friends, settle via smart contract.** No more chasing people for money.
+Split expenses with friends, settle in a smart contract. Solidity 0.8.20 on Monad testnet, Next.js 14 frontend.
 
-Built for the **BuildAnything Spark Hackathon** — vibecoded with ❤️
+Built for the **BuildAnything Spark Hackathon**.
 
-[![Monad](https://img.shields.io/badge/Monad-Testnet-8b5cf6)](https://testnet.monad.xyz)
-[![Solidity](https://img.shields.io/badge/Solidity-0.8.20-363636)](https://soliditylang.org)
-[![Next.js](https://img.shields.io/badge/Next.js-14-black)](https://nextjs.org)
+## Live deployment
 
-## The Problem
+| | |
+|---|---|
+| Contract | `0x4D6e0C8443943a25862B5bB229Aa9dbB8197d92c` |
+| Network | Monad Testnet (chain ID `10143`) |
+| Splits created | `1` (`splitCount()` read at block 85,189,546) |
+| Explorer | [testnet.monadexplorer.com](https://testnet.monadexplorer.com/address/0x4D6e0C8443943a25862B5bB229Aa9dbB8197d92c) |
 
-You go out for dinner with 5 friends. The bill is 3 MON. You pay upfront... and then spend the next week DMing everyone "hey, can you send me 0.6 MON?" 
+The contract is live — 24,966 bytes of runtime bytecode. It has not been audited and holds testnet funds only.
 
-**SplitMon fixes this.** One person creates a split, friends pay their share to a smart contract, and funds are released automatically. No awkward reminders. No forgotten IOUs.
+## The part worth reading: the tests found two ways to lose money
 
-## How It Works
+The contract shipped first with no tests. The suite in `tests/` compiles `contracts/SplitMon.sol` with the standalone `solc` binary and runs it on **py-evm** through `eth-tester` — real bytecode, real value transfers, nothing mocked. Writing it surfaced two accounting bugs:
 
-| Step | Action | Description |
-|------|--------|-------------|
-| 1 | **Create** | Set amount, add friends' addresses, fund the split |
-| 2 | **Share** | Give friends the Split ID — they pay directly |
-| 3 | **Settle** | All paid? Funds auto-release to creator |
-| 4 | **Refund** | Deadline passed? Everyone gets their money back |
+**1. `settle()` stranded every reimbursement.** The creator funds the whole bill up front, so once everyone pays, the contract holds `totalAmount` plus each participant's reimbursement. `settle()` transferred only `totalAmount`: on a 3 ETH split across three people the creator put in 3 and got 3 back, and the 2 ETH the other two paid stayed in the contract with no function able to move them. Payout is now `totalAmount` plus reimbursements, so the creator is made whole and the balance lands at zero.
 
-### Partial Release
-If at least 2 people have paid but not everyone, the creator can **release partial funds** — collect what's been paid so far while the rest stays open for refunds.
+**2. `releaseFunds()` paid the same money on every call.** Nothing recorded what had already been released, so the creator could call it twice: 2 ETH out, 2 ETH out again, contract empty. The next participant's payment then reverted because the settle transfer could not be funded — he could not join the split at all. Releases now track a `released` total and pay only the difference; `settle()` subtracts it.
 
-## Smart Contract
+Both are covered by regression tests. Fix and tests: [`da6dd3b`](https://github.com/EVM0x/splitmon/commit/da6dd3be).
 
-**Address:** `0x9f8b012407bF1D84055828dA60aD0B6F7D6891e5`  
-**Network:** Monad Testnet (Chain ID: 10143)  
-**Explorer:** [Monad Testnet Explorer](https://testnet.monadexplorer.com)
-
-### Functions
-
-| Function | Description |
-|----------|-------------|
-| `createSplit(participants[], deadline, title)` | Create a new split (payable) |
-| `payShare(splitId)` | Pay your share |
-| `releaseFunds(splitId)` | Creator releases partial funds (≥2 paid) |
-| `refund(splitId)` | Claim refund after deadline |
-| `getSplit(splitId)` | View full split details |
-| `splitCount()` | Total splits created |
-
-### Events
-
-- `SplitCreated` — New split created
-- `PaymentMade` — Participant paid their share
-- `PartialRelease` — Creator released partial funds
-- `SplitSettled` — All paid, funds released
-- `SplitRefunded` — Everyone refunded
-- `ParticipantRefunded` — Individual refund claimed
-
-### Tests
-
-The contract has no Hardhat `node_modules` in this checkout, so `tests/` compiles
-`contracts/SplitMon.sol` with the standalone `solc` binary and executes it on
-py-evm: real bytecode, real value transfers, nothing mocked.
+39 tests currently cover `createSplit`, `payShare`, `releaseFunds`, `refund` and the view layer — including double-payment, refund-after-partial-release, settle-after-release, and the odd totals that do not divide evenly.
 
 ```bash
 pip install web3 'eth-tester[py-evm]'
-solc --version      # 0.8.x must be on PATH
+solc --version      # 0.8.x on PATH
 pytest tests/ -v
 ```
 
-## Tech Stack
+## How it works
 
-- **Smart Contract:** Solidity 0.8.20 + Foundry
-- **Frontend:** Next.js 14 + TypeScript + Tailwind CSS
-- **Web3:** Wagmi v2 + Viem
+1. **Create** — set the total, add friends' addresses, fund the split. You count as a participant who has already paid.
+2. **Share** — hand out the split ID, each friend calls `payShare`.
+3. **Settle** — the last payment releases everything to the creator.
+4. **Refund** — past the deadline, participants take their share back.
 
-## Quick Start
+**Partial release.** If at least two people have paid but not everyone, the creator can collect what has landed so far. The rest stays open and refundable.
+
+## Contract interface
+
+| Function | |
+|---|---|
+| `createSplit(address[] participants, uint256 deadline, string title)` | payable, creates a split |
+| `payShare(uint256 splitId)` | payable, pays exactly one share |
+| `releaseFunds(uint256 splitId)` | creator only, partial release (≥2 paid) |
+| `refund(uint256 splitId)` | after deadline, per participant |
+| `getSplit(uint256 splitId)` | view |
+| `splitCount()` | view |
+
+Events: `SplitCreated`, `PaymentMade`, `PartialRelease`, `SplitSettled`, `SplitRefunded`, `ParticipantRefunded`.
+
+## Guards
+
+- Participants ≤ 20, total must divide evenly across them
+- Deadline must be in the future and within 30 days
+- Creator cannot be listed as his own participant; no zero address; no duplicates
+- Direct transfers rejected
+- Checks-effects-interactions throughout; `released` counter prevents double payout
+- `payShare` after the deadline is refused; `refund` before it is refused
+
+## Frontend
+
+Next.js 14 (app router) + TypeScript + Tailwind, Wagmi v2 + Viem for the wallet connection. Static export.
 
 ```bash
-# Clone
-git clone https://github.com/EVM0x/splitmon.git
-cd splitmon
-
-# Smart contract
-forge build
-
-# Frontend
-cd frontend
-npm install
-npm run dev
+cd frontend && npm install && npm run dev
 ```
 
 ## Deploy
@@ -95,13 +81,8 @@ forge create \
   contracts/SplitMon.sol:SplitMon
 ```
 
-## Security
-
-- ✅ No reentrancy vectors (checks-effects-interactions pattern)
-- ✅ Timeout protection prevents locked funds
-- ✅ Only creator can release funds
-- ✅ Only participants can pay or refund
+A Hardhat config is included as an alternative (`hardhat.config.cjs`, network `monadTestnet`).
 
 ## License
 
-MIT — Built for the [BuildAnything Spark Hackathon](https://buildanything.so/hackathons/spark)
+MIT
